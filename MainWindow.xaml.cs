@@ -1,4 +1,4 @@
-using Microsoft.Win32; using NAudio.Wave; using System.Collections.ObjectModel; using System.Windows; using System.Windows.Controls;
+using Microsoft.Win32; using NAudio.Wave; using NAudio.Midi; using System.Collections.ObjectModel; using System.Windows; using System.Windows.Controls;
 namespace SYXStudio;
 public partial class MainWindow : Window {
  private readonly ObservableCollection<string> samples=new(); private WaveOutEvent? output; private AudioFileReader? reader; private string? selectedPath; private MidiIn? midiIn;
