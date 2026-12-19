@@ -1,133 +1,169 @@
 using Microsoft.Win32;
+using NAudio.Wave;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
-using System.Windows.Controls;
 
 namespace SYXStudio;
 
 public partial class MainWindow : Window
 {
-    private readonly ObservableCollection<string> patches = new();
-    private byte[]? bank;
-    private string? loadedPath;
-    private const int HeaderLength = 6;
-    private const int VoiceSize = 128;
-    private const int VoiceCount = 32;
-    private const int BankDataLength = VoiceSize * VoiceCount;
-    private const int NameOffset = 118;
-    private const int NameLength = 10;
-    private const int ExpectedLength = HeaderLength + BankDataLength + 2;
+    private string? audioPath;
+    private byte[]? generatedSyx;
+    private readonly ObservableCollection<OperatorRow> operatorRows = new();
 
     public MainWindow()
     {
         InitializeComponent();
-        PatchList.ItemsSource = patches;
+        OperatorList.ItemsSource = operatorRows;
     }
 
-    private void OpenBank_Click(object sender, RoutedEventArgs e)
+    private sealed class OperatorRow
     {
-        var dialog = new OpenFileDialog { Title = "Open DX7 / SMK-37 PRO SysEx bank", Filter = "SysEx bank (*.syx)|*.syx|All files (*.*)|*.*" };
+        public string Name { get; set; } = "";
+        public int Level { get; set; }
+    }
+
+    private void LoadAudio_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Choose source audio", Filter = "Audio files (*.wav;*.mp3)|*.wav;*.mp3|WAV files (*.wav)|*.wav|MP3 files (*.mp3)|*.mp3" };
         if (dialog.ShowDialog() != true) return;
+        audioPath = dialog.FileName;
+        AudioFileText.Text = Path.GetFileName(audioPath);
+        AnalysisText.Text = "Audio loaded. Press ANALYZE & CREATE FM PATCH.";
+        StatusText.Text = "Audio ready.";
+        generatedSyx = null;
+    }
+
+    private void CreatePatch_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(audioPath) || !File.Exists(audioPath))
+        {
+            MessageBox.Show("First load a WAV or MP3 audio file.", "No audio loaded", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
         try
         {
-            var bytes = File.ReadAllBytes(dialog.FileName);
-            ValidateBank(bytes);
-            bank = bytes;
-            loadedPath = dialog.FileName;
-            RefreshPatchList();
-            PatchList.SelectedIndex = 0;
-            FileLabel.Text = System.IO.Path.GetFileName(loadedPath);
-            StatusText.Text = $"Loaded {VoiceCount} patches · {bytes.Length:N0} bytes";
+            var metrics = AnalyzeAudio(audioPath);
+            int[] levels = BuildOperatorLevels(metrics);
+            string patchName = CleanPatchName(PatchNameInput.Text);
+            generatedSyx = BuildSingleVoiceSyx(patchName, levels, metrics.EstimatedFrequency);
+            operatorRows.Clear();
+            for (int i = 0; i < 6; i++) operatorRows.Add(new OperatorRow { Name = $"OPERATOR {i + 1}", Level = levels[i] });
+            PatchTitle.Text = patchName;
+            PatchDetails.Text = $"Estimated pitch {metrics.EstimatedFrequency:0.0} Hz · {metrics.Duration:0.0}s · {metrics.SampleRate:N0} Hz source";
+            AnalysisText.Text = $"Estimated fundamental: {metrics.EstimatedFrequency:0.0} Hz\nRMS level: {metrics.Rms:0.000}\nZero-crossing rate: {metrics.ZeroCrossingRate:0.000}\nTone estimate: {(metrics.ZeroCrossingRate > 0.18 ? "bright / noisy" : "smooth / tonal")}";
+            StatusText.Text = "FM approximation created. Export the .syx patch.";
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "Cannot open SYX bank", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(ex.Message, "Audio analysis failed", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
-    private static void ValidateBank(byte[] data)
+    private sealed record AudioMetrics(double EstimatedFrequency, double Rms, double ZeroCrossingRate, double Duration, int SampleRate);
+
+    private static AudioMetrics AnalyzeAudio(string path)
     {
-        if (data.Length != ExpectedLength)
-            throw new InvalidDataException($"This is not a supported 32-voice DX7 bank. Expected {ExpectedLength} bytes, got {data.Length}.");
-        if (data[0] != 0xF0 || data[1] != 0x43 || data[3] != 0x09 || data[4] != 0x20 || data[5] != 0x00 || data[^1] != 0xF7)
-            throw new InvalidDataException("Unsupported SysEx format. Expected a Yamaha DX7 32-voice bank (F0 43 ... 09 20 00 ... F7).");
-        for (int i = HeaderLength; i < data.Length - 2; i++)
-            if (data[i] > 0x7F) throw new InvalidDataException($"Invalid 7-bit SysEx data at byte {i}.");
-        byte expected = CalculateChecksum(data.AsSpan(HeaderLength, BankDataLength));
-        if (data[HeaderLength + BankDataLength] != expected)
-            throw new InvalidDataException($"Bank checksum is invalid. Expected {expected:X2}, found {data[HeaderLength + BankDataLength]:X2}.");
+        using var reader = Path.GetExtension(path).Equals(".mp3", StringComparison.OrdinalIgnoreCase)
+            ? (WaveStream)new Mp3FileReader(path)
+            : new WaveFileReader(path);
+        var provider = reader.ToSampleProvider();
+        int channels = Math.Max(1, provider.WaveFormat.Channels);
+        int rate = provider.WaveFormat.SampleRate;
+        float[] buffer = new float[8192];
+        double sumSquares = 0, previous = 0;
+        long samples = 0, crossings = 0;
+        int read;
+        while ((read = provider.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            for (int i = 0; i < read; i += channels)
+            {
+                double value = Math.Clamp(buffer[i], -1.0f, 1.0f);
+                sumSquares += value * value;
+                if (samples > 0 && ((previous <= 0 && value > 0) || (previous >= 0 && value < 0))) crossings++;
+                previous = value;
+                samples++;
+            }
+        }
+        if (samples < 2) throw new InvalidDataException("The selected audio file contains no usable samples.");
+        double rms = Math.Sqrt(sumSquares / samples);
+        double zcr = (double)crossings / samples;
+        double frequency = Math.Clamp(zcr * rate / 2.0, 20.0, 4000.0);
+        return new AudioMetrics(frequency, rms, zcr, (double)samples / rate, rate);
     }
 
-    private static byte CalculateChecksum(ReadOnlySpan<byte> payload)
+    private static int[] BuildOperatorLevels(AudioMetrics m)
     {
-        int sum = 0;
-        foreach (byte value in payload) sum += value;
-        return (byte)((128 - (sum & 0x7F)) & 0x7F);
+        double loudness = Math.Clamp(m.Rms * 1.8, 0.12, 1.0);
+        double brightness = Math.Clamp(m.ZeroCrossingRate * 3.0, 0.0, 1.0);
+        return Enumerable.Range(0, 6)
+            .Select(i => Math.Clamp((int)Math.Round((72 - i * 5 + brightness * (i * 3 - 4)) * loudness), 18, 90))
+            .ToArray();
     }
 
-    private string ReadPatchName(int index)
+    private static string CleanPatchName(string? value)
     {
-        if (bank == null) return "";
-        int start = HeaderLength + index * VoiceSize + NameOffset;
-        return System.Text.Encoding.ASCII.GetString(bank, start, NameLength).Trim();
+        string name = new string((value ?? "AUDIO FM").ToUpperInvariant().Where(c => c >= 32 && c <= 126).Take(10).ToArray()).Trim();
+        return (name.Length == 0 ? "AUDIO FM" : name).PadRight(10, ' ');
     }
 
-    private void RefreshPatchList()
+    private static byte[] BuildSingleVoiceSyx(string name, int[] levels, double frequency)
     {
-        patches.Clear();
-        for (int i = 0; i < VoiceCount; i++) patches.Add($"{i + 1:00}  {ReadPatchName(i)}");
+        // Yamaha DX7 single-voice dump: 155 unpacked voice bytes, checksum, 163 bytes total.
+        // Six operators are ordered OP6..OP1 in the transmitted voice data.
+        byte[] voice = new byte[155];
+        for (int op = 0; op < 6; op++)
+        {
+            int p = op * 21;
+            voice[p + 0] = 99; voice[p + 1] = 75; voice[p + 2] = 55; voice[p + 3] = 45;
+            voice[p + 4] = 99; voice[p + 5] = 78; voice[p + 6] = 60; voice[p + 7] = 0;
+            voice[p + 8] =  noteBreakPoint();
+            voice[p + 9] = 0; voice[p + 10] = 0;
+            voice[p + 11] = 0; voice[p + 12] = 0; voice[p + 13] = 0;
+            voice[p + 14] = 0; voice[p + 15] = 0;
+            voice[p + 16] = (byte)levels[5 - op];
+            voice[p + 17] = 0;
+            voice[p + 18] = (byte)Math.Clamp((int)Math.Round(frequency / 440.0), 1, 31);
+            voice[p + 19] = 0;
+            voice[p + 20] = 7;
+        }
+        voice[126] = 99; voice[127] = 99; voice[128] = 99; voice[129] = 99;
+        voice[130] = 50; voice[131] = 50; voice[132] = 50; voice[133] = 50;
+        voice[134] = 31; // Algorithm 32: six carriers
+        voice[135] = 3; voice[136] = 0;
+        voice[137] = 35; voice[138] = 0; voice[139] = 0; voice[140] = 0;
+        voice[141] = 0; voice[142] = 0; voice[143] = 3; voice[144] = 24;
+        System.Text.Encoding.ASCII.GetBytes(name).CopyTo(voice, 145);
+
+        byte[] message = new byte[163];
+        message[0] = 0xF0; message[1] = 0x43; message[2] = 0x00; message[3] = 0x00;
+        message[4] = 0x01; message[5] = 0x1B;
+        Array.Copy(voice, 0, message, 6, 155);
+        int sum = voice.Sum(b => b);
+        message[161] = (byte)((-sum) & 0x7F);
+        message[162] = 0xF7;
+        return message;
+
+        static byte noteBreakPoint() => 39;
     }
 
-    private void PatchList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void ExportPatch_Click(object sender, RoutedEventArgs e)
     {
-        int index = PatchList.SelectedIndex;
-        if (bank == null || index < 0) return;
-        string name = ReadPatchName(index);
-        SelectedName.Text = name;
-        NameInput.Text = name;
-        PatchInfo.Text = $"Patch {index + 1} of 32 · DX7 voice data · {VoiceSize} bytes";
-        ValidationText.Text = "Valid Yamaha DX7 32-voice bank. Header, 7-bit data and checksum verified.";
-    }
-
-    private void Rename_Click(object sender, RoutedEventArgs e)
-    {
-        int index = PatchList.SelectedIndex;
-        if (bank == null || index < 0) { StatusText.Text = "Open a bank and select a patch first."; return; }
-        string name = NameInput.Text.Trim().ToUpperInvariant();
-        if (name.Length == 0) { MessageBox.Show("Enter a patch name.", "Patch name"); return; }
-        if (name.Any(c => c < 32 || c > 126)) { MessageBox.Show("Use standard ASCII characters only.", "Patch name"); return; }
-        name = name.PadRight(NameLength, ' ');
-        int start = HeaderLength + index * VoiceSize + NameOffset;
-        var nameBytes = System.Text.Encoding.ASCII.GetBytes(name);
-        Array.Copy(nameBytes, 0, bank!, start, NameLength);
-        bank![HeaderLength + BankDataLength] = CalculateChecksum(bank.AsSpan(HeaderLength, BankDataLength));
-        RefreshPatchList();
-        PatchList.SelectedIndex = index;
-        StatusText.Text = $"Renamed patch {index + 1}. Export the bank to save your changes.";
-    }
-
-    private void ExportBank_Click(object sender, RoutedEventArgs e)
-    {
-        if (bank == null) { StatusText.Text = "Open a compatible bank first."; return; }
-        var dialog = new SaveFileDialog { Title = "Export DX7 SysEx bank", Filter = "SysEx bank (*.syx)|*.syx", DefaultExt = ".syx", FileName = "My-DX7-Bank.syx" };
+        if (generatedSyx == null)
+        {
+            MessageBox.Show("Load audio and create an FM patch first.", "No patch to export", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dialog = new SaveFileDialog { Title = "Export generated DX7 patch", Filter = "SysEx patch (*.syx)|*.syx", DefaultExt = ".syx", FileName = "Audio-FM-Patch.syx" };
         if (dialog.ShowDialog() != true) return;
         try
         {
-            bank[HeaderLength + BankDataLength] = CalculateChecksum(bank.AsSpan(HeaderLength, BankDataLength));
-            ValidateBank(bank);
-            File.WriteAllBytes(dialog.FileName, bank);
-            StatusText.Text = $"Exported valid 32-patch bank: {System.IO.Path.GetFileName(dialog.FileName)}";
-            MessageBox.Show("Your DX7-compatible bank was exported with a recalculated checksum. Import it into the SMK-37 PRO using its patch import function.", "Export complete", MessageBoxButton.OK, MessageBoxImage.Information);
+            File.WriteAllBytes(dialog.FileName, generatedSyx);
+            StatusText.Text = $"Exported {Path.GetFileName(dialog.FileName)} · {generatedSyx.Length} bytes";
+            MessageBox.Show("A 163-byte Yamaha DX7 single-voice SysEx patch was exported. Import it into a compatible DX7/FM synthesizer, then play notes using a MIDI keyboard. The patch is an approximation of the source audio.", "Export complete", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Error); }
-    }
-
-    private void Clear_Click(object sender, RoutedEventArgs e)
-    {
-        bank = null; loadedPath = null; patches.Clear(); SelectedName.Text = "Open a DX7-compatible .syx bank";
-        PatchInfo.Text = "No bank loaded"; NameInput.Clear(); FileLabel.Text = "No file loaded";
-        ValidationText.Text = "Open a compatible DX7 voice bank to inspect its format and checksum.";
-        StatusText.Text = "Bank cleared.";
     }
 }
