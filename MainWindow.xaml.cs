@@ -17,7 +17,7 @@ public partial class MainWindow : Window {
   if(editor.ShowDialog()!=true)return;
   try
   {
-   var parts=editor.HexText.Split(new[]{' ','\\t','\\r','\\n',',',';'},StringSplitOptions.RemoveEmptyEntries);
+   var parts=System.Text.RegularExpressions.Regex.Split(editor.HexText.Trim(), @"[\\s,;]+").Where(p=>p.Length>0).ToArray();
    var data=parts.Select(p=>Convert.ToByte(p.StartsWith("0x",StringComparison.OrdinalIgnoreCase)?p[2..]:p,16)).ToArray();
    if(data.Length<2||data[0]!=0xF0||data[^1]!=0xF7)throw new InvalidOperationException("A SysEx message must start with F0 and end with F7.");
    if(data.Skip(1).Take(data.Length-2).Any(b=>b>0x7F))throw new InvalidOperationException("Bytes between F0 and F7 must be 00–7F for a standard MIDI SysEx message.");
