@@ -1,55 +1,132 @@
-using Microsoft.Win32; using NAudio.Wave; using NAudio.Midi; using System.Collections.ObjectModel; using System.Windows; using System.Windows.Controls;
+using Microsoft.Win32;
+using System.Collections.ObjectModel;
+using System.Windows;
+using System.Windows.Controls;
+
 namespace SYXStudio;
-public partial class MainWindow : Window {
- private readonly ObservableCollection<string> samples=new(); private WaveOutEvent? output; private AudioFileReader? reader; private string? selectedPath; private MidiIn? midiIn;
- public MainWindow(){InitializeComponent();SampleList.ItemsSource=samples;}
- private void Import_Click(object sender,RoutedEventArgs e){var d=new OpenFileDialog{Title="Import audio samples",Filter="Supported audio|*.wav;*.mp3|WAV|*.wav|MP3|*.mp3",Multiselect=true};if(d.ShowDialog()!=true)return;foreach(var f in d.FileNames)if(!samples.Contains(f))samples.Add(f);StatusText.Text=$"{d.FileNames.Length} file(s) imported";if(SampleList.SelectedIndex<0&&samples.Count>0)SampleList.SelectedIndex=0;}
- private void SampleList_SelectionChanged(object sender,SelectionChangedEventArgs e){if(SampleList.SelectedItem is not string p)return;selectedPath=p;SelectedName.Text=System.IO.Path.GetFileName(p);try{using var info=new AudioFileReader(p);FileInfo.Text=$"{info.WaveFormat.SampleRate} Hz · {info.WaveFormat.Channels} channel(s) · {info.TotalTime:mm\\:ss}";}catch(Exception ex){FileInfo.Text="Could not read audio: "+ex.Message;}StopPlayback();}
- private void Play_Click(object sender,RoutedEventArgs e){if(selectedPath is null){StatusText.Text="Import and select an audio file first.";return;}try{StopPlayback();reader=new AudioFileReader(selectedPath);output=new WaveOutEvent();output.Init(reader);output.Play();StatusText.Text="Playing: "+System.IO.Path.GetFileName(selectedPath);}catch(Exception ex){StatusText.Text="Playback error: "+ex.Message;}}
- private void Stop_Click(object sender,RoutedEventArgs e)=>StopPlayback();
- private void StopPlayback(){output?.Stop();output?.Dispose();output=null;reader?.Dispose();reader=null;}
- private void Remove_Click(object sender,RoutedEventArgs e){if(SampleList.SelectedItem is string p)samples.Remove(p);selectedPath=null;SelectedName.Text="Select a sample";FileInfo.Text="WAV · MP3";StopPlayback();}
- private void Midi_Click(object sender,RoutedEventArgs e){try{if(MidiIn.NumberOfDevices==0){StatusText.Text="No MIDI input found. Connect a MIDI keyboard.";return;}var labels=Enumerable.Range(0,MidiIn.NumberOfDevices).Select(i=>$"{i}: {MidiIn.DeviceInfo(i).ProductName}").ToArray();var picker=new MidiPicker(labels){Owner=this};if(picker.ShowDialog()!=true)return;midiIn?.Stop();midiIn?.Dispose();midiIn=new MidiIn(picker.SelectedIndex);midiIn.MessageReceived+=(_,a)=>{if(a.MidiEvent is NoteOnEvent n&&n.Velocity>0)Dispatcher.Invoke(()=>StatusText.Text=$"MIDI note received: {n.NoteNumber} · velocity {n.Velocity}");};midiIn.Start();StatusText.Text="MIDI input connected: "+MidiIn.DeviceInfo(picker.SelectedIndex).ProductName;}catch(Exception ex){StatusText.Text="MIDI error: "+ex.Message;}}
 
- private void ExportSyx_Click(object sender,RoutedEventArgs e)
- {
-  var editor=new SyxMessageEditor { Owner=this };
-  if(editor.ShowDialog()!=true)return;
-  try
-  {
-   var parts=System.Text.RegularExpressions.Regex.Split(editor.HexText.Trim(), @"[\s,;]+").Where(p=>p.Length>0).ToArray();
-   var data=parts.Select(p=>Convert.ToByte(p.StartsWith("0x",StringComparison.OrdinalIgnoreCase)?p[2..]:p,16)).ToArray();
-   if(data.Length<2||data[0]!=0xF0||data[^1]!=0xF7)throw new InvalidOperationException("A SysEx message must start with F0 and end with F7.");
-   if(data.Skip(1).Take(data.Length-2).Any(b=>b>0x7F))throw new InvalidOperationException("Bytes between F0 and F7 must be 00–7F for a standard MIDI SysEx message.");
-   var save=new SaveFileDialog{Title="Export System Exclusive file",Filter="SysEx files (*.syx)|*.syx",FileName="MyPatch.syx",DefaultExt=".syx"};
-   if(save.ShowDialog()!=true)return;
-   System.IO.File.WriteAllBytes(save.FileName,data);
-   StatusText.Text=$"Exported {data.Length} bytes to {System.IO.Path.GetFileName(save.FileName)}";
-   MessageBox.Show("SYX file created. Note: this is a raw custom SysEx message. A synthesizer will only recognize it if the message matches that device's SysEx specification.","SYX Studio",MessageBoxButton.OK,MessageBoxImage.Information);
-  }
-  catch(Exception ex){MessageBox.Show("Could not export SYX: "+ex.Message,"SYX export",MessageBoxButton.OK,MessageBoxImage.Warning);}
- }
-
- protected override void OnClosed(EventArgs e){StopPlayback();midiIn?.Stop();midiIn?.Dispose();base.OnClosed(e);}
-}
-
-public sealed class SyxMessageEditor:Window
+public partial class MainWindow : Window
 {
- private readonly TextBox input=new();
- public string HexText=>input.Text;
- public SyxMessageEditor()
- {
-  Title="Create a SysEx message";Width=560;Height=300;WindowStartupLocation=WindowStartupLocation.CenterOwner;ResizeMode=ResizeMode.NoResize;
-  var panel=new StackPanel{Margin=new Thickness(18)};
-  panel.Children.Add(new TextBlock{Text="Enter SysEx bytes in hexadecimal (separated by spaces):",FontWeight=FontWeights.SemiBold});
-  input.Text="F0 7D 01 F7";input.Margin=new Thickness(0,12,0,10);input.Padding=new Thickness(8);input.FontFamily=new System.Windows.Media.FontFamily("Consolas");input.FontSize=16;
-  panel.Children.Add(input);
-  panel.Children.Add(new TextBlock{Text="Example: F0 7D 01 F7. F0 starts the message and F7 ends it. 7D is reserved for non-commercial / educational use; it is not a universal synth patch ID.",TextWrapping=TextWrapping.Wrap,Foreground=System.Windows.Media.Brushes.DarkGray,Margin=new Thickness(0,0,0,14)});
-  var buttons=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
-  var cancel=new Button{Content="Cancel",Padding=new Thickness(14,7,14,7),Margin=new Thickness(0,0,8,0)};cancel.Click+=(_,_)=>DialogResult=false;
-  var ok=new Button{Content="Export...",Padding=new Thickness(14,7,14,7),IsDefault=true};ok.Click+=(_,_)=>DialogResult=true;
-  buttons.Children.Add(cancel);buttons.Children.Add(ok);panel.Children.Add(buttons);Content=panel;
- }
-}
+    private readonly ObservableCollection<string> patches = new();
+    private byte[]? bank;
+    private string? loadedPath;
+    private const int HeaderLength = 6;
+    private const int VoiceSize = 128;
+    private const int VoiceCount = 32;
+    private const int BankDataLength = VoiceSize * VoiceCount;
+    private const int NameOffset = 118;
+    private const int NameLength = 10;
+    private const int ExpectedLength = HeaderLength + BankDataLength + 2;
 
-public sealed class MidiPicker:Window{private readonly ComboBox combo=new();public int SelectedIndex=>combo.SelectedIndex;public MidiPicker(string[] devices){Title="Select MIDI input";Width=380;Height=170;WindowStartupLocation=WindowStartupLocation.CenterOwner;var p=new StackPanel{Margin=new Thickness(16)};p.Children.Add(new TextBlock{Text="Choose your MIDI keyboard:"});combo.ItemsSource=devices;combo.SelectedIndex=0;combo.Margin=new Thickness(0,10,0,10);p.Children.Add(combo);var b=new Button{Content="Connect",Padding=new Thickness(12,6,12,6),HorizontalAlignment=HorizontalAlignment.Right};b.Click+=(_,_)=>DialogResult=true;p.Children.Add(b);Content=p;}}
+    public MainWindow()
+    {
+        InitializeComponent();
+        PatchList.ItemsSource = patches;
+    }
+
+    private void OpenBank_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Open DX7 / SMK-37 PRO SysEx bank", Filter = "SysEx bank (*.syx)|*.syx|All files (*.*)|*.*" };
+        if (dialog.ShowDialog() != true) return;
+        try
+        {
+            var bytes = File.ReadAllBytes(dialog.FileName);
+            ValidateBank(bytes);
+            bank = bytes;
+            loadedPath = dialog.FileName;
+            RefreshPatchList();
+            PatchList.SelectedIndex = 0;
+            FileLabel.Text = System.IO.Path.GetFileName(loadedPath);
+            StatusText.Text = $"Loaded {VoiceCount} patches · {bytes.Length:N0} bytes";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Cannot open SYX bank", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private static void ValidateBank(byte[] data)
+    {
+        if (data.Length != ExpectedLength)
+            throw new InvalidDataException($"This is not a supported 32-voice DX7 bank. Expected {ExpectedLength} bytes, got {data.Length}.");
+        if (data[0] != 0xF0 || data[1] != 0x43 || data[3] != 0x09 || data[4] != 0x20 || data[5] != 0x00 || data[^1] != 0xF7)
+            throw new InvalidDataException("Unsupported SysEx format. Expected a Yamaha DX7 32-voice bank (F0 43 ... 09 20 00 ... F7).");
+        for (int i = HeaderLength; i < data.Length - 2; i++)
+            if (data[i] > 0x7F) throw new InvalidDataException($"Invalid 7-bit SysEx data at byte {i}.");
+        byte expected = CalculateChecksum(data.AsSpan(HeaderLength, BankDataLength));
+        if (data[HeaderLength + BankDataLength] != expected)
+            throw new InvalidDataException($"Bank checksum is invalid. Expected {expected:X2}, found {data[HeaderLength + BankDataLength]:X2}.");
+    }
+
+    private static byte CalculateChecksum(ReadOnlySpan<byte> payload)
+    {
+        int sum = 0;
+        foreach (byte value in payload) sum += value;
+        return (byte)((128 - (sum & 0x7F)) & 0x7F);
+    }
+
+    private string ReadPatchName(int index)
+    {
+        if (bank == null) return "";
+        int start = HeaderLength + index * VoiceSize + NameOffset;
+        return System.Text.Encoding.ASCII.GetString(bank, start, NameLength).Trim();
+    }
+
+    private void RefreshPatchList()
+    {
+        patches.Clear();
+        for (int i = 0; i < VoiceCount; i++) patches.Add($"{i + 1:00}  {ReadPatchName(i)}");
+    }
+
+    private void PatchList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        int index = PatchList.SelectedIndex;
+        if (bank == null || index < 0) return;
+        string name = ReadPatchName(index);
+        SelectedName.Text = name;
+        NameInput.Text = name;
+        PatchInfo.Text = $"Patch {index + 1} of 32 · DX7 voice data · {VoiceSize} bytes";
+        ValidationText.Text = "Valid Yamaha DX7 32-voice bank. Header, 7-bit data and checksum verified.";
+    }
+
+    private void Rename_Click(object sender, RoutedEventArgs e)
+    {
+        int index = PatchList.SelectedIndex;
+        if (bank == null || index < 0) { StatusText.Text = "Open a bank and select a patch first."; return; }
+        string name = NameInput.Text.Trim().ToUpperInvariant();
+        if (name.Length == 0) { MessageBox.Show("Enter a patch name.", "Patch name"); return; }
+        if (name.Any(c => c < 32 || c > 126)) { MessageBox.Show("Use standard ASCII characters only.", "Patch name"); return; }
+        name = name.PadRight(NameLength, ' ');
+        int start = HeaderLength + index * VoiceSize + NameOffset;
+        var nameBytes = System.Text.Encoding.ASCII.GetBytes(name);
+        Array.Copy(nameBytes, 0, bank!, start, NameLength);
+        bank![HeaderLength + BankDataLength] = CalculateChecksum(bank.AsSpan(HeaderLength, BankDataLength));
+        RefreshPatchList();
+        PatchList.SelectedIndex = index;
+        StatusText.Text = $"Renamed patch {index + 1}. Export the bank to save your changes.";
+    }
+
+    private void ExportBank_Click(object sender, RoutedEventArgs e)
+    {
+        if (bank == null) { StatusText.Text = "Open a compatible bank first."; return; }
+        var dialog = new SaveFileDialog { Title = "Export DX7 SysEx bank", Filter = "SysEx bank (*.syx)|*.syx", DefaultExt = ".syx", FileName = "My-DX7-Bank.syx" };
+        if (dialog.ShowDialog() != true) return;
+        try
+        {
+            bank[HeaderLength + BankDataLength] = CalculateChecksum(bank.AsSpan(HeaderLength, BankDataLength));
+            ValidateBank(bank);
+            File.WriteAllBytes(dialog.FileName, bank);
+            StatusText.Text = $"Exported valid 32-patch bank: {System.IO.Path.GetFileName(dialog.FileName)}";
+            MessageBox.Show("Your DX7-compatible bank was exported with a recalculated checksum. Import it into the SMK-37 PRO using its patch import function.", "Export complete", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex) { MessageBox.Show(ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    private void Clear_Click(object sender, RoutedEventArgs e)
+    {
+        bank = null; loadedPath = null; patches.Clear(); SelectedName.Text = "Open a DX7-compatible .syx bank";
+        PatchInfo.Text = "No bank loaded"; NameInput.Clear(); FileLabel.Text = "No file loaded";
+        ValidationText.Text = "Open a compatible DX7 voice bank to inspect its format and checksum.";
+        StatusText.Text = "Bank cleared.";
+    }
+}
